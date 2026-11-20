@@ -692,6 +692,34 @@ async function doInit(): Promise<void> {
         data JSONB NOT NULL
       );
     `),
+    // Site visit tracking (admin "Статистика" page). Deliberately a plain
+    // relational table -- not the JSONB row-per-entity pattern above --
+    // because analytics needs cheap GROUP BY/COUNT DISTINCT/AVG aggregation
+    // over potentially tens of thousands of rows, which JSONB columns make
+    // slow and awkward. visitor_id/session_id are random, client-generated
+    // anonymous ids (see apps/web/src/lib/analytics.ts) -- no IP address,
+    // name or phone number is ever stored here.
+    sql.query(`
+      CREATE TABLE IF NOT EXISTS page_views (
+        id BIGSERIAL PRIMARY KEY,
+        visitor_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        referrer TEXT,
+        device_type TEXT,
+        duration_seconds INTEGER,
+        update_token TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `),
+  ]);
+
+  // Indexes depend on page_views already existing, so these must come
+  // after the block above rather than inside it.
+  await Promise.all([
+    sql.query(`CREATE INDEX IF NOT EXISTS idx_page_views_created_at ON page_views (created_at);`),
+    sql.query(`CREATE INDEX IF NOT EXISTS idx_page_views_visitor_id ON page_views (visitor_id);`),
+    sql.query(`CREATE INDEX IF NOT EXISTS idx_page_views_session_id ON page_views (session_id);`),
   ]);
 
   await Promise.all([
@@ -1093,6 +1121,76 @@ async function startServer() {
     res.json({ status: 'ok', timestamp: new Date().toISOString() });
   });
 
+  // ANALYTICS / VISIT TRACKING API
+  // POST routes here are intentionally public (no requireAdminAuth) --
+  // they're called by the public site's own client-side tracker (see
+  // apps/web/src/lib/analytics.ts) on every pageview and page exit. Only
+  // anonymous, client-generated ids are accepted; no IP, name or phone
+  // number is ever read or stored. Requests from known bots/crawlers are
+  // dropped (204, no DB write) so they don't inflate the visitor numbers
+  // the admin panel shows.
+  const BOT_UA_PATTERN = /bot|crawler|spider|crawling|slurp|bingpreview|facebookexternalhit|telegrambot|whatsapp|curl\/|wget\/|python-requests|headlesschrome|phantomjs|googlebot|yandex|bytespider|ahrefsbot|semrushbot|mj12bot|dotbot|pingdom|uptimerobot|lighthouse|pagespeed/i;
+
+  app.post('/api/track', async (req, res) => {
+    const ua = req.header('user-agent') || '';
+    if (!ua || BOT_UA_PATTERN.test(ua)) {
+      return res.status(204).end();
+    }
+
+    const { visitorId, sessionId, path: pagePath, referrer, deviceType } = req.body || {};
+    if (
+      typeof visitorId !== 'string' || !visitorId ||
+      typeof sessionId !== 'string' || !sessionId ||
+      typeof pagePath !== 'string' || !pagePath
+    ) {
+      return res.status(400).json({ error: 'visitorId, sessionId va path majburiy.' });
+    }
+
+    try {
+      const sql = getSql();
+      const updateToken = crypto.randomBytes(16).toString('hex');
+      const safeReferrer = typeof referrer === 'string' && referrer ? referrer.slice(0, 500) : null;
+      const safeDeviceType = ['mobile', 'tablet', 'desktop'].includes(deviceType) ? deviceType : 'desktop';
+
+      const rows = (await sql.query(
+        `INSERT INTO page_views (visitor_id, session_id, path, referrer, device_type, update_token)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [visitorId.slice(0, 100), sessionId.slice(0, 100), pagePath.slice(0, 300), safeReferrer, safeDeviceType, updateToken]
+      )) as any[];
+
+      res.status(201).json({ id: rows[0].id, token: updateToken });
+    } catch (err: any) {
+      // Tracking must never break the visitor's actual page load/navigation.
+      console.error('[Track Error]', err);
+      res.status(204).end();
+    }
+  });
+
+  // POST (not PATCH): the client flushes this via navigator.sendBeacon,
+  // which only supports POST, when the visitor leaves or changes page --
+  // that's the only reliable moment to know how long they stayed.
+  // update_token (returned by POST /api/track above) must match so a
+  // guessed/enumerated id can't be used to plant fake durations.
+  app.post('/api/track/duration', async (req, res) => {
+    const { id, token, durationSeconds } = req.body || {};
+    const dur = Number(durationSeconds);
+    if (!id || typeof token !== 'string' || !token || !Number.isFinite(dur) || dur < 0) {
+      return res.status(204).end();
+    }
+
+    try {
+      const sql = getSql();
+      const cappedDuration = Math.min(Math.round(dur), 6 * 3600); // clamp obviously-bogus values
+      await sql.query(
+        `UPDATE page_views SET duration_seconds = $1 WHERE id = $2 AND update_token = $3`,
+        [cappedDuration, id, token]
+      );
+    } catch (err: any) {
+      console.error('[Track Duration Error]', err);
+    }
+    res.status(204).end();
+  });
+
   // LEADS API
   // GET is admin-only: leads carry customer names and phone numbers.
   app.get('/api/leads', requireAdminAuth, async (req, res) => {
@@ -1391,6 +1489,179 @@ async function startServer() {
     const notifications = await getAll<{ id: string }>('notifications');
     await Promise.all(notifications.map((n) => patchRow('notifications', n.id, { isRead: true })));
     res.json({ success: true });
+  });
+
+  // ADMIN ANALYTICS — aggregates page_views (see /api/track above) for the
+  // admin panel's "Статистика" page. Admin-only: raw page_views rows carry
+  // no PII, but the aggregate traffic picture is still business-sensitive.
+  // All figures for the requested period are computed in one batch of
+  // parallel queries rather than one request per metric, matching the
+  // round-trip-minimizing approach already used by doInit() above.
+  app.get('/api/admin/analytics', requireAdminAuth, async (req, res) => {
+    const RANGE_DAYS: Record<string, number> = { '7d': 7, '30d': 30, '90d': 90 };
+    const rangeParam = RANGE_DAYS[String(req.query.range)] ? String(req.query.range) : '7d';
+    const days = RANGE_DAYS[rangeParam];
+
+    const now = new Date();
+    const since = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+    const prevSince = new Date(since.getTime() - days * 24 * 60 * 60 * 1000);
+    const sinceIso = since.toISOString();
+
+    try {
+      const sql = getSql();
+      const [
+        summaryRows,
+        prevSummaryRows,
+        bounceRows,
+        visitorTypeRows,
+        timeseriesRows,
+        topPagesRows,
+        deviceRows,
+        durationRows,
+        referrerRows,
+      ] = (await Promise.all([
+        sql.query(
+          `SELECT COUNT(DISTINCT visitor_id) AS unique_visitors,
+                  COUNT(DISTINCT session_id) AS sessions,
+                  COUNT(*) AS page_views,
+                  AVG(duration_seconds) FILTER (WHERE duration_seconds IS NOT NULL) AS avg_duration
+           FROM page_views WHERE created_at >= $1`,
+          [sinceIso]
+        ),
+        sql.query(
+          `SELECT COUNT(DISTINCT visitor_id) AS unique_visitors, COUNT(*) AS page_views
+           FROM page_views WHERE created_at >= $1 AND created_at < $2`,
+          [prevSince.toISOString(), sinceIso]
+        ),
+        sql.query(
+          `WITH session_counts AS (
+             SELECT session_id, COUNT(*) AS views FROM page_views
+             WHERE created_at >= $1 GROUP BY session_id
+           )
+           SELECT COUNT(*) FILTER (WHERE views = 1) AS single_view_sessions, COUNT(*) AS total_sessions
+           FROM session_counts`,
+          [sinceIso]
+        ),
+        sql.query(
+          `WITH period_visitors AS (
+             SELECT DISTINCT visitor_id FROM page_views WHERE created_at >= $1
+           ),
+           first_seen AS (
+             SELECT visitor_id, MIN(created_at) AS first_seen_at FROM page_views GROUP BY visitor_id
+           )
+           SELECT
+             COUNT(*) FILTER (WHERE fs.first_seen_at >= $1) AS new_visitors,
+             COUNT(*) FILTER (WHERE fs.first_seen_at < $1) AS returning_visitors
+           FROM period_visitors pv JOIN first_seen fs ON fs.visitor_id = pv.visitor_id`,
+          [sinceIso]
+        ),
+        sql.query(
+          `SELECT date_trunc('day', created_at) AS day,
+                  COUNT(DISTINCT visitor_id) AS visitors,
+                  COUNT(*) AS page_views
+           FROM page_views WHERE created_at >= $1
+           GROUP BY day ORDER BY day ASC`,
+          [sinceIso]
+        ),
+        sql.query(
+          `SELECT path, COUNT(*) AS views, COUNT(DISTINCT visitor_id) AS unique_visitors,
+                  AVG(duration_seconds) FILTER (WHERE duration_seconds IS NOT NULL) AS avg_duration
+           FROM page_views WHERE created_at >= $1
+           GROUP BY path ORDER BY views DESC LIMIT 10`,
+          [sinceIso]
+        ),
+        sql.query(
+          `SELECT COALESCE(device_type, 'desktop') AS device_type, COUNT(*) AS count
+           FROM page_views WHERE created_at >= $1
+           GROUP BY device_type ORDER BY count DESC`,
+          [sinceIso]
+        ),
+        sql.query(
+          `SELECT
+             CASE
+               WHEN duration_seconds < 10 THEN '0-10s'
+               WHEN duration_seconds < 30 THEN '10-30s'
+               WHEN duration_seconds < 60 THEN '30-60s'
+               WHEN duration_seconds < 180 THEN '1-3m'
+               WHEN duration_seconds < 600 THEN '3-10m'
+               ELSE '10m+'
+             END AS bucket,
+             COUNT(*) AS count
+           FROM page_views WHERE created_at >= $1 AND duration_seconds IS NOT NULL
+           GROUP BY bucket`,
+          [sinceIso]
+        ),
+        sql.query(
+          `SELECT
+             CASE WHEN referrer IS NULL OR referrer = '' THEN 'To‘g‘ridan-to‘g‘ri'
+                  ELSE regexp_replace(referrer, '^https?://([^/]+).*$', '\\1')
+             END AS source,
+             COUNT(DISTINCT session_id) AS sessions
+           FROM page_views WHERE created_at >= $1
+           GROUP BY source ORDER BY sessions DESC LIMIT 8`,
+          [sinceIso]
+        ),
+      ])) as any[][];
+
+      // Fill in zero-visit days so the timeseries chart has one point per
+      // calendar day in range, not just the days that happened to have traffic.
+      const dayMap = new Map<string, { visitors: number; pageViews: number }>();
+      for (const row of timeseriesRows) {
+        const key = new Date(row.day).toISOString().slice(0, 10);
+        dayMap.set(key, { visitors: Number(row.visitors), pageViews: Number(row.page_views) });
+      }
+      const timeseries: { date: string; visitors: number; pageViews: number }[] = [];
+      for (let i = days - 1; i >= 0; i--) {
+        const key = new Date(now.getTime() - i * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        timeseries.push({ date: key, ...(dayMap.get(key) || { visitors: 0, pageViews: 0 }) });
+      }
+
+      const summary = (summaryRows[0] || {}) as any;
+      const prevSummary = (prevSummaryRows[0] || {}) as any;
+      const bounce = (bounceRows[0] || {}) as any;
+      const visitorTypes = (visitorTypeRows[0] || {}) as any;
+
+      const pctDelta = (curr: number, prev: number): number | null => {
+        if (!prev) return null;
+        return Math.round(((curr - prev) / prev) * 1000) / 10;
+      };
+
+      const uniqueVisitors = Number(summary.unique_visitors || 0);
+      const pageViews = Number(summary.page_views || 0);
+      const totalSessions = Number(bounce.total_sessions || 0);
+
+      const DURATION_BUCKET_ORDER = ['0-10s', '10-30s', '30-60s', '1-3m', '3-10m', '10m+'];
+      const durationBucketMap = new Map(durationRows.map((r: any) => [r.bucket, Number(r.count)]));
+
+      res.json({
+        range: rangeParam,
+        since: sinceIso,
+        summary: {
+          uniqueVisitors,
+          uniqueVisitorsDeltaPct: pctDelta(uniqueVisitors, Number(prevSummary.unique_visitors || 0)),
+          sessions: Number(summary.sessions || 0),
+          pageViews,
+          pageViewsDeltaPct: pctDelta(pageViews, Number(prevSummary.page_views || 0)),
+          avgDurationSeconds: summary.avg_duration ? Math.round(Number(summary.avg_duration)) : null,
+          bounceRatePct: totalSessions > 0 ? Math.round((Number(bounce.single_view_sessions) / totalSessions) * 1000) / 10 : null,
+          newVisitors: Number(visitorTypes.new_visitors || 0),
+          returningVisitors: Number(visitorTypes.returning_visitors || 0),
+        },
+        timeseries,
+        topPages: topPagesRows.map((r: any) => ({
+          path: r.path,
+          views: Number(r.views),
+          uniqueVisitors: Number(r.unique_visitors),
+          avgDurationSeconds: r.avg_duration ? Math.round(Number(r.avg_duration)) : null,
+        })),
+        devices: deviceRows.map((r: any) => ({ deviceType: r.device_type, count: Number(r.count) })),
+        durationBuckets: DURATION_BUCKET_ORDER.map((b) => ({ bucket: b, count: durationBucketMap.get(b) || 0 })),
+        referrers: referrerRows.map((r: any) => ({ source: r.source, sessions: Number(r.sessions) })),
+      });
+    } catch (err: any) {
+      console.error('[Analytics Error]', err);
+      res.status(500).json({ error: 'Statistikani olishda xatolik yuz berdi.', detail: String(err?.message || err) });
+    }
   });
 
   // TELEGRAM MINI APP — bot menu button + /start webhook

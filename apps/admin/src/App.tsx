@@ -4,6 +4,7 @@ import { LanguageProvider } from './context/LanguageContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { AdminLayout } from './components/AdminLayout';
 import { AdminDashboardHome } from './pages/AdminDashboardHome';
+import { AdminAnalytics } from './pages/AdminAnalytics';
 import { AdminLeads } from './pages/AdminLeads';
 import { AdminProducts } from './pages/AdminProducts';
 import { AdminCategories } from './pages/AdminCategories';
@@ -51,6 +52,8 @@ const AdminRouter: React.FC = () => {
 
   const renderContent = () => {
     switch (currentPath) {
+      case '/admin/analytics':
+        return <AdminAnalytics />;
       case '/admin/leads':
         return <AdminLeads />;
       case '/admin/products':
