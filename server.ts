@@ -890,7 +890,22 @@ async function sendTelegramNotification(lead: any) {
     `🔢 <b>Soni:</b> ${lead.quantity ?? 1}\n` +
     `💬 <b>Izoh:</b> ${lead.comment || 'Izoh biriktirilmagan'}\n` +
     `🔗 <b>Manbaa:</b> ${sourceLabel}\n` +
-    `🕒 <b>Vaqt:</b> ${new Date(lead.createdAt).toLocaleString('uz-UZ')}`;
+    // Vercel's serverless runtime always runs in UTC regardless of
+    // locale -- toLocaleString('uz-UZ') alone silently formatted in UTC
+    // (5 hours behind Tashkent), while the admin CRM table showed the
+    // correct local time because it formats in the admin's own browser.
+    // Pinning timeZone explicitly makes this correct no matter where the
+    // function executes.
+    `🕒 <b>Vaqt:</b> ${new Date(lead.createdAt).toLocaleString('uz-UZ', {
+      timeZone: 'Asia/Tashkent',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    })}`;
 
   // Send to every configured recipient independently -- one recipient
   // being unreachable (e.g. hasn't started the bot, or a stale id) must
