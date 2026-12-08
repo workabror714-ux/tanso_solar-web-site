@@ -883,12 +883,21 @@ async function sendTelegramNotification(lead: any) {
   // came from.
   const sourceLabel = lead.source === 'telegram-miniapp' ? 'Bot' : 'Sayt';
 
+  // Every lead field comes straight from a public, unauthenticated form, and
+  // this message is sent with parse_mode HTML -- so it MUST be escaped.
+  // Unescaped, anyone could submit a "name" like <a href="https://evil">…</a>
+  // and have a phishing link delivered to the admins' Telegram as if TANSO's
+  // own bot had sent it (or a stray "<" would make Telegram reject the
+  // message, silently losing the lead notification).
+  const esc = (v: unknown) =>
+    String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
   const message = `☀️ <b>YANGI TANSO SOLAR SO‘ROVI</b>\n\n` +
-    `👤 <b>Mijoz:</b> ${lead.fullName}\n` +
-    `📞 <b>Telefon:</b> <code>${lead.phone}</code>\n` +
-    `📦 <b>Mahsulot:</b> ${lead.productName || 'Umumiy konsultatsiya'}\n` +
-    `🔢 <b>Soni:</b> ${lead.quantity ?? 1}\n` +
-    `💬 <b>Izoh:</b> ${lead.comment || 'Izoh biriktirilmagan'}\n` +
+    `👤 <b>Mijoz:</b> ${esc(lead.fullName)}\n` +
+    `📞 <b>Telefon:</b> <code>${esc(lead.phone)}</code>\n` +
+    `📦 <b>Mahsulot:</b> ${esc(lead.productName || 'Umumiy konsultatsiya')}\n` +
+    `🔢 <b>Soni:</b> ${esc(lead.quantity ?? 1)}\n` +
+    `💬 <b>Izoh:</b> ${esc(lead.comment || 'Izoh biriktirilmagan')}\n` +
     `🔗 <b>Manbaa:</b> ${sourceLabel}\n` +
     // Vercel's serverless runtime always runs in UTC regardless of
     // locale -- toLocaleString('uz-UZ') alone silently formatted in UTC
@@ -980,19 +989,96 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   }
 }
 
+// --- RATE LIMITING -----------------------------------------------------
+// Best-effort, in-memory, per server instance (Vercel Fluid Compute reuses
+// instances, so this does slow down a single attacker hammering the site;
+// for a hard global limit also add a Vercel Firewall rate-limit rule).
+// Keyed by client IP: on Vercel, x-real-ip / the first x-forwarded-for hop
+// is set by Vercel's own edge and can't be spoofed by the client.
+function clientIp(req: express.Request): string {
+  const real = req.header('x-real-ip');
+  if (real) return real.trim();
+  const fwd = req.header('x-forwarded-for');
+  if (fwd) return fwd.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+/** Returns true if this key is still under `max` hits in the current window. */
+function rateLimitHit(key: string, max: number, windowMs: number): boolean {
+  const now = Date.now();
+  // Opportunistic cleanup so the map can't grow without bound.
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets) if (v.resetAt <= now) rateBuckets.delete(k);
+  }
+  const b = rateBuckets.get(key);
+  if (!b || b.resetAt <= now) {
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  b.count += 1;
+  return b.count <= max;
+}
+
+function isRateLimited(key: string, max: number, windowMs: number): boolean {
+  const b = rateBuckets.get(key);
+  return !!b && b.resetAt > Date.now() && b.count >= max;
+}
+
+// Wrong admin keys (login screen OR any protected API call) are counted per
+// IP; after 10 wrong guesses in 15 minutes that IP is locked out of all
+// admin endpoints for the rest of the window, so the key can't be
+// brute-forced.
+const ADMIN_FAIL_MAX = 10;
+const ADMIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+
 function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   if (!ADMIN_API_KEY) {
     console.error('[Admin Auth] ADMIN_API_KEY is not set — refusing admin request.');
     return res.status(500).json({ error: 'Server administrator sozlanmagan (ADMIN_API_KEY yo‘q). Vercel environment variables ga qo‘shing.' });
   }
+  const failKey = `admin-fail:${clientIp(req)}`;
+  if (isRateLimited(failKey, ADMIN_FAIL_MAX, ADMIN_FAIL_WINDOW_MS)) {
+    return res.status(429).json({ error: 'Juda ko‘p noto‘g‘ri urinish. 15 daqiqadan keyin qayta urinib ko‘ring.' });
+  }
   const provided = req.header('x-admin-key') || '';
   if (!provided || !timingSafeEqualStr(provided, ADMIN_API_KEY)) {
+    rateLimitHit(failKey, ADMIN_FAIL_MAX, ADMIN_FAIL_WINDOW_MS);
+    console.warn(`[Admin Auth] Rejected admin request ${req.method} ${req.path} from ${clientIp(req)}`);
     return res.status(401).json({ error: 'Ruxsat yo‘q. Admin panelga qayta kiring.' });
   }
   next();
 }
 
+// Express 4 does not catch errors thrown from async route handlers: a
+// failed DB query used to become an unhandled promise rejection, leaving
+// the request hanging until the function timed out. Wrapping every
+// handler sends such errors to the error middleware registered at the end
+// of startServer() instead.
+for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+  const original = (app as any)[method].bind(app);
+  (app as any)[method] = (pathArg: any, ...handlers: any[]) => {
+    // app.get('setting') (single string arg) is Express's settings getter.
+    if (method === 'get' && handlers.length === 0) return original(pathArg);
+    const wrapped = handlers.map((h) =>
+      typeof h === 'function' && h.length < 4
+        ? (req: any, res: any, next: any) => {
+            try {
+              const out = h(req, res, next);
+              if (out && typeof out.catch === 'function') out.catch(next);
+            } catch (err) {
+              next(err);
+            }
+          }
+        : h
+    );
+    return original(pathArg, ...wrapped);
+  };
+}
+
 async function startServer() {
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '10mb' }));
 
   // API responses must always be live — never cached by Telegram's
@@ -1006,10 +1092,16 @@ async function startServer() {
     if (!ADMIN_API_KEY) {
       return res.status(500).json({ error: 'Server administrator sozlanmagan (ADMIN_API_KEY yo‘q).' });
     }
+    const failKey = `admin-fail:${clientIp(req)}`;
+    if (isRateLimited(failKey, ADMIN_FAIL_MAX, ADMIN_FAIL_WINDOW_MS)) {
+      return res.status(429).json({ error: 'Juda ko‘p noto‘g‘ri urinish. 15 daqiqadan keyin qayta urinib ko‘ring.' });
+    }
     const { key } = req.body || {};
     if (typeof key === 'string' && timingSafeEqualStr(key, ADMIN_API_KEY)) {
       return res.json({ ok: true });
     }
+    rateLimitHit(failKey, ADMIN_FAIL_MAX, ADMIN_FAIL_WINDOW_MS);
+    console.warn(`[Admin Auth] Failed admin login from ${clientIp(req)}`);
     res.status(401).json({ error: 'Noto‘g‘ri kalit.' });
   });
 
@@ -1126,8 +1218,9 @@ async function startServer() {
       await ensureDb();
       next();
     } catch (err: any) {
+      // Details go to the server log only -- this response is public.
       console.error('[DB Init Error]', err);
-      res.status(500).json({ error: 'Database ulanishda xatolik yuz berdi.', detail: String(err?.message || err) });
+      res.status(500).json({ error: 'Database ulanishda xatolik yuz berdi.' });
     }
   });
 
@@ -1147,6 +1240,11 @@ async function startServer() {
   const BOT_UA_PATTERN = /bot|crawler|spider|crawling|slurp|bingpreview|facebookexternalhit|telegrambot|whatsapp|curl\/|wget\/|python-requests|headlesschrome|phantomjs|googlebot|yandex|bytespider|ahrefsbot|semrushbot|mj12bot|dotbot|pingdom|uptimerobot|lighthouse|pagespeed/i;
 
   app.post('/api/track', async (req, res) => {
+    // A real visitor produces a handful of page views a minute; anything
+    // far beyond that is someone inflating the statistics.
+    if (!rateLimitHit(`track:${clientIp(req)}`, 60, 60 * 1000)) {
+      return res.status(204).end();
+    }
     const ua = req.header('user-agent') || '';
     if (!ua || BOT_UA_PATTERN.test(ua)) {
       return res.status(204).end();
@@ -1216,24 +1314,43 @@ async function startServer() {
   // POST stays public — this is how the site's own contact/order forms
   // (and the Telegram mini app) submit a new lead.
   app.post('/api/leads', async (req, res) => {
-    const { fullName, phone, productId, productName, category, quantity, comment, source, type } = req.body;
-
-    if (!fullName || !phone) {
-      return res.status(400).json({ error: 'Ism va telefon raqami kiritilishi shart.' });
+    // Public endpoint: limit how fast one IP can create leads, so nobody can
+    // flood the CRM table and the admins' Telegram with junk requests.
+    if (!rateLimitHit(`lead:${clientIp(req)}`, 5, 10 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Juda ko‘p so‘rov yuborildi. Birozdan keyin qayta urinib ko‘ring.' });
     }
 
+    const { fullName, phone, productId, productName, category, quantity, comment, source, type } = req.body || {};
+
+    // Everything here is attacker-controllable: accept only strings of
+    // sane length (a non-string fullName used to crash the handler on
+    // .trim(), and a multi-megabyte comment would be stored and relayed).
+    const str = (v: unknown, max: number): string | undefined =>
+      typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined;
+
+    const cleanName = str(fullName, 100);
+    const cleanPhone = str(phone, 30);
+    if (!cleanName || !cleanPhone || !/^[+\d][\d\s()-]{5,29}$/.test(cleanPhone)) {
+      return res.status(400).json({ error: 'Ism va telefon raqami to‘g‘ri kiritilishi shart.' });
+    }
+
+    const LEAD_TYPES = ['product_request', 'consultation', 'contact_form', 'custom'];
+    const qtyNum = Number(quantity);
+
     const newLead = {
-      id: `lead-${Date.now()}`,
-      type: type || (productId ? 'product_request' : 'consultation'),
-      fullName: fullName.trim(),
-      phone: phone.trim(),
-      productId: productId || undefined,
-      productName: productName || undefined,
-      category: category || undefined,
-      // quantity can legitimately be 0 — only fall back to 1 when it's genuinely missing.
-      quantity: (quantity !== undefined && quantity !== null && quantity !== '') ? Number(quantity) : 1,
-      comment: comment ? comment.trim() : '',
-      source: source || '/',
+      id: `lead-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      type: LEAD_TYPES.includes(type) ? type : (productId ? 'product_request' : 'consultation'),
+      fullName: cleanName,
+      phone: cleanPhone,
+      productId: str(productId, 100),
+      productName: str(productName, 1000),
+      category: str(category, 100),
+      // quantity can legitimately be 0 — only fall back to 1 when it's genuinely missing/invalid.
+      quantity: Number.isFinite(qtyNum) && quantity !== '' && quantity !== null && quantity !== undefined
+        ? Math.min(Math.max(Math.round(qtyNum), 0), 10000)
+        : 1,
+      comment: str(comment, 2000) || '',
+      source: str(source, 500) || '/',
       status: 'NEW' as const,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -1245,7 +1362,7 @@ async function startServer() {
 
     // Create Notification
     const newNotif = {
-      id: `notif-${Date.now()}`,
+      id: `notif-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
       leadId: newLead.id,
       title: 'Yangi so‘rov kelib tushdi',
       message: `${newLead.fullName} - ${newLead.productName || 'Konsultatsiya'}`,
@@ -1856,7 +1973,37 @@ async function startServer() {
       // numeric chat id couldn't otherwise be recovered: it isn't a
       // supergroup (no message permalinks to read it from), and a
       // diagnostic bot couldn't be added to the group to look it up.
-      if (text.trim() === '/getid' && (message.chat.type === 'group' || message.chat.type === 'supergroup')) {
+      //
+      // SECURITY: the bot is public, so ANYONE can add it to their own
+      // group and type /getid. Unrestricted, that silently redirected every
+      // customer lead (names + phone numbers) to a stranger's group. Only
+      // a known admin may run it now: their Telegram user id must be in
+      // the TELEGRAM_ADMIN_IDS env var (comma-separated), or already be one
+      // of the current private-chat notification recipients.
+      const cmd = text.trim().split(/\s|@/)[0];
+      if (cmd === '/getid' && (message.chat.type === 'group' || message.chat.type === 'supergroup')) {
+        const fromId = String(message.from?.id || '');
+        const currentSettings = await getSettings<Record<string, unknown>>().catch(() => null);
+        const allowedIds = new Set(
+          [process.env.TELEGRAM_ADMIN_IDS || '', String(currentSettings?.telegramChatId || process.env.TELEGRAM_CHAT_ID || '')]
+            .join(',')
+            .split(',')
+            .map((s) => s.trim())
+            // Only private-chat ids (positive numbers) identify a person;
+            // negative ids are groups and must not authorize anything.
+            .filter((s) => /^\d+$/.test(s))
+        );
+
+        if (!fromId || !allowedIds.has(fromId)) {
+          console.warn(`[Telegram Webhook] Refused /getid from user ${fromId || '?'} in chat ${chatId}`);
+          await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: chatId, text: '⛔ Bu buyruq faqat TANSO SOLAR administratorlari uchun.' }),
+          });
+          return;
+        }
+
         await updateSettings({ telegramChatId: String(chatId) });
         await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
           method: 'POST',
@@ -1871,6 +2018,20 @@ async function startServer() {
     } catch (err) {
       console.error('[Telegram Webhook Error]', err);
     }
+  });
+
+  // Catches errors from any /api handler (see the async wrapper next to
+  // requireAdminAuth). Logs the details server-side, never sends them out.
+  app.use('/api', (err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    console.error(`[API Error] ${req.method} ${req.path}`, err);
+    if (res.headersSent) return next(err);
+    if (err?.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Noto‘g‘ri so‘rov formati.' });
+    }
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'So‘rov hajmi juda katta.' });
+    }
+    res.status(500).json({ error: 'Serverda xatolik yuz berdi.' });
   });
 
   // Vite Middleware or Static Production Serving
