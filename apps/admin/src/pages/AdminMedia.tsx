@@ -27,7 +27,7 @@ export const AdminMedia: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/media', { headers: adminHeaders() });
+      const res = await fetch('/api/media', { headers: adminHeaders(), cache: 'no-store' });
       const data = await res.json().catch(() => []);
       if (!res.ok) throw new Error((data as any)?.error || 'Ошибка при получении списка медиафайлов.');
       setItems(Array.isArray(data) ? data : []);

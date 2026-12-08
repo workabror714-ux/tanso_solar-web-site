@@ -162,7 +162,7 @@ export const AdminAnalytics: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/admin/analytics?range=${r}`, { headers: adminHeaders() });
+      const res = await fetch(`/api/admin/analytics?range=${r}`, { headers: adminHeaders(), cache: "no-store" });
       const json = await res.json().catch(() => null);
       if (!res.ok) throw new Error(json?.error || 'Статистикани олишда хатолик.');
       setData(json);

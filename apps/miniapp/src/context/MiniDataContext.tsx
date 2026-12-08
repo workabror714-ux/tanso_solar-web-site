@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { Category, Product, SiteSettings, Lead } from '@tanso/shared/types';
-import { initialCategories, initialProducts, initialSiteSettings } from '@tanso/shared/data/initialData';
+import { initialSiteSettings } from '@tanso/shared/data/initialData';
 
 /**
  * Reads from the exact same /api/categories, /api/products, /api/settings
@@ -15,6 +15,9 @@ interface MiniDataContextType {
   products: Product[];
   settings: SiteSettings;
   isLoading: boolean;
+  /** True once the first live fetch has succeeded. Until then nothing is rendered from data. */
+  hasLoaded: boolean;
+  loadError: boolean;
   refresh: () => Promise<void>;
   createLead: (leadData: Partial<Lead>) => Promise<{ success: boolean; error?: string }>;
 }
@@ -22,24 +25,40 @@ interface MiniDataContextType {
 const MiniDataContext = createContext<MiniDataContextType | undefined>(undefined);
 
 export const MiniDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [categories, setCategories] = useState<Category[]>(initialCategories);
-  const [products, setProducts] = useState<Product[]>(initialProducts);
+  // Start EMPTY — never seed the UI with the bundled demo data. Before,
+  // every refresh briefly (or, if the API was slow/failed, permanently)
+  // showed the static initialData catalog instead of the live database.
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  // Only a type-safe placeholder: the shell doesn't render pages until
+  // hasLoaded is true, so these values are never shown to the user.
   const [settings, setSettings] = useState<SiteSettings>(initialSiteSettings);
   const [isLoading, setIsLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+
+  const getJson = async (url: string) => {
+    const r = await fetch(url, { cache: 'no-store' });
+    if (!r.ok) throw new Error(`${url} -> ${r.status}`);
+    return r.json();
+  };
 
   const fetchAll = async () => {
     try {
       setIsLoading(true);
+      setLoadError(false);
       const [resCats, resProds, resSettings] = await Promise.all([
-        fetch('/api/categories').then((r) => (r.ok ? r.json() : null)),
-        fetch('/api/products').then((r) => (r.ok ? r.json() : null)),
-        fetch('/api/settings').then((r) => (r.ok ? r.json() : null)),
+        getJson('/api/categories'),
+        getJson('/api/products'),
+        getJson('/api/settings'),
       ]);
-      if (Array.isArray(resCats) && resCats.length) setCategories(resCats);
-      if (Array.isArray(resProds) && resProds.length) setProducts(resProds);
-      if (resSettings) setSettings(resSettings);
+      setCategories(Array.isArray(resCats) ? resCats : []);
+      setProducts(Array.isArray(resProds) ? resProds : []);
+      if (resSettings && typeof resSettings === 'object') setSettings(resSettings);
+      setHasLoaded(true);
     } catch (err) {
-      console.error('[MiniApp] Failed to load live data, using fallback.', err);
+      console.error('[MiniApp] Failed to load live data.', err);
+      setLoadError(true);
     } finally {
       setIsLoading(false);
     }
@@ -65,7 +84,7 @@ export const MiniDataProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   return (
-    <MiniDataContext.Provider value={{ categories, products, settings, isLoading, refresh: fetchAll, createLead }}>
+    <MiniDataContext.Provider value={{ categories, products, settings, isLoading, hasLoaded, loadError, refresh: fetchAll, createLead }}>
       {children}
     </MiniDataContext.Provider>
   );

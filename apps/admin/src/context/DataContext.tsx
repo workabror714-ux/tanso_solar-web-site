@@ -2,10 +2,7 @@ import React, { createContext, useContext, useState, useEffect } from 'react';
 import {
   Category, Product, HeroBanner, Service, Project, Partner, Certificate, SiteSettings, Lead, AdminNotification, LeadStatus
 } from '@tanso/shared/types';
-import {
-  initialCategories, initialProducts, initialHeroBanners, initialServices,
-  initialProjects, initialPartners, initialCertificates, initialSiteSettings, initialLeads
-} from '@tanso/shared/data/initialData';
+import { initialSiteSettings } from '@tanso/shared/data/initialData';
 
 // Every mutating admin API call (and the two reads below that expose
 // customer/business data — leads and notifications) must carry the admin
@@ -20,6 +17,7 @@ import {
 function adminFetch(url: string, options: RequestInit = {}) {
   const key = localStorage.getItem('tanso_admin_key') || '';
   return fetch(url, {
+    cache: 'no-store',
     ...options,
     headers: {
       ...(options.headers || {}),
@@ -27,6 +25,8 @@ function adminFetch(url: string, options: RequestInit = {}) {
     },
   });
 }
+
+class UnauthorizedError extends Error {}
 
 interface DataContextType {
   categories: Category[];
@@ -40,6 +40,11 @@ interface DataContextType {
   leads: Lead[];
   notifications: AdminNotification[];
   isLoading: boolean;
+  /** True once a full live fetch has succeeded. Pages aren't rendered before that. */
+  hasLoaded: boolean;
+  loadError: boolean;
+  /** Re-fetches everything from the API. Resolves to 'unauthorized' if the saved admin key was rejected. */
+  refresh: () => Promise<'ok' | 'unauthorized' | 'error'>;
 
   createLead: (leadData: Partial<Lead>) => Promise<{ success: boolean; lead?: Lead; error?: string }>;
   updateLeadStatus: (id: string, status: LeadStatus, adminNotes?: string) => Promise<void>;
@@ -79,59 +84,83 @@ interface DataContextType {
 const DataContext = createContext<DataContextType | undefined>(undefined);
 
 export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [categories, setCategories] = useState<Category[]>(initialCategories);
-  const [products, setProducts] = useState<Product[]>(initialProducts);
-  const [banners, setBanners] = useState<HeroBanner[]>(initialHeroBanners);
-  const [services, setServices] = useState<Service[]>(initialServices);
-  const [projects, setProjects] = useState<Project[]>(initialProjects);
-  const [partners, setPartners] = useState<Partner[]>(initialPartners);
-  const [certificates, setCertificates] = useState<Certificate[]>(initialCertificates);
+  // Start EMPTY — never seed the admin UI with the bundled demo data.
+  // Before, every refresh showed static initialData (demo products, demo
+  // leads, default settings…) until — or, if a request failed, instead of —
+  // the live database. Worse, forms like AdminSettings copy these values
+  // into their own state on mount, so stale static values could be saved
+  // back over real data.
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [banners, setBanners] = useState<HeroBanner[]>([]);
+  const [services, setServices] = useState<Service[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [partners, setPartners] = useState<Partner[]>([]);
+  const [certificates, setCertificates] = useState<Certificate[]>([]);
+  // Type-safe placeholder only: pages render after hasLoaded, by which
+  // point this has been replaced with the live settings.
   const [settings, setSettings] = useState<SiteSettings>(initialSiteSettings);
-  const [leads, setLeads] = useState<Lead[]>(initialLeads);
+  const [leads, setLeads] = useState<Lead[]>([]);
   const [notifications, setNotifications] = useState<AdminNotification[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [hasLoaded, setHasLoaded] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<boolean>(false);
 
-  const fetchAllData = async () => {
+  const getJson = async (req: Promise<Response>) => {
+    const r = await req;
+    if (r.status === 401) throw new UnauthorizedError();
+    if (!r.ok) throw new Error(`${r.url} -> ${r.status}`);
+    return r.json();
+  };
+
+  // Not run on mount: the admin router calls this once the user is
+  // authenticated (on page load with a saved session, and right after
+  // login) so admin-only requests always carry a valid key.
+  const fetchAllData = async (): Promise<'ok' | 'unauthorized' | 'error'> => {
     try {
       setIsLoading(true);
+      setLoadError(false);
+      const noStore: RequestInit = { cache: 'no-store' };
       const [
         resCats, resProds, resBanners, resServs, resProjs, resParts, resCerts, resSetts, resLeads, resNotifs
       ] = await Promise.all([
-        fetch('/api/categories').then(r => r.ok ? r.json() : null),
-        fetch('/api/products').then(r => r.ok ? r.json() : null),
-        fetch('/api/banners').then(r => r.ok ? r.json() : null),
-        fetch('/api/services').then(r => r.ok ? r.json() : null),
-        fetch('/api/projects').then(r => r.ok ? r.json() : null),
-        fetch('/api/partners').then(r => r.ok ? r.json() : null),
-        fetch('/api/certificates').then(r => r.ok ? r.json() : null),
+        getJson(fetch('/api/categories', noStore)),
+        getJson(fetch('/api/products', noStore)),
+        getJson(fetch('/api/banners', noStore)),
+        getJson(fetch('/api/services', noStore)),
+        getJson(fetch('/api/projects', noStore)),
+        getJson(fetch('/api/partners', noStore)),
+        getJson(fetch('/api/certificates', noStore)),
         // Full settings (incl. Telegram token/chat id) — admin-only, auth'd.
-        adminFetch('/api/admin/settings').then(r => r.ok ? r.json() : null),
+        getJson(adminFetch('/api/admin/settings')),
         // Leads and notifications carry customer contact details —
         // admin-only, auth'd.
-        adminFetch('/api/leads').then(r => r.ok ? r.json() : null),
-        adminFetch('/api/notifications').then(r => r.ok ? r.json() : null),
+        getJson(adminFetch('/api/leads')),
+        getJson(adminFetch('/api/notifications')),
       ]);
 
-      if (resCats) setCategories(resCats);
-      if (resProds) setProducts(resProds);
-      if (resBanners) setBanners(resBanners);
-      if (resServs) setServices(resServs);
-      if (resProjs) setProjects(resProjs);
-      if (resParts) setPartners(resParts);
-      if (resCerts) setCertificates(resCerts);
-      if (resSetts) setSettings(resSetts);
-      if (resLeads) setLeads(resLeads);
-      if (resNotifs) setNotifications(resNotifs);
+      const arr = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
+      setCategories(arr<Category>(resCats));
+      setProducts(arr<Product>(resProds));
+      setBanners(arr<HeroBanner>(resBanners));
+      setServices(arr<Service>(resServs));
+      setProjects(arr<Project>(resProjs));
+      setPartners(arr<Partner>(resParts));
+      setCertificates(arr<Certificate>(resCerts));
+      if (resSetts && typeof resSetts === 'object') setSettings(resSetts);
+      setLeads(arr<Lead>(resLeads));
+      setNotifications(arr<AdminNotification>(resNotifs));
+      setHasLoaded(true);
+      return 'ok';
     } catch (err) {
-      console.warn('API fetch error, using initial data', err);
+      if (err instanceof UnauthorizedError) return 'unauthorized';
+      console.error('[Admin] Failed to load live data.', err);
+      setLoadError(true);
+      return 'error';
     } finally {
       setIsLoading(false);
     }
   };
-
-  useEffect(() => {
-    fetchAllData();
-  }, []);
 
   const createLead = async (leadData: Partial<Lead>) => {
     try {
@@ -429,6 +458,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   return (
     <DataContext.Provider value={{
       categories, products, banners, services, projects, partners, certificates, settings, leads, notifications, isLoading,
+      hasLoaded, loadError, refresh: fetchAllData,
       createLead, updateLeadStatus, markLeadRead, deleteLead,
       addProduct, updateProduct, deleteProduct,
       addCategory, updateCategory, deleteCategory,
